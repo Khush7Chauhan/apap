@@ -58,24 +58,32 @@ const existing: Record<string, any> = {
 
 function mockDb(options: {
     row: Record<string, unknown> | null;
-    linkedTemplates?: Array<{ templateModel: unknown }>;
+    linkedTemplates?: Array<{ id: number }>;
 }) {
+    const capturedSelects: any[] = [];
     const capturedWhereClauses: any[] = [];
+    const capturedLimits: number[] = [];
     let selectCallCount = 0;
 
     const db: any = {
-        select: jest.fn().mockImplementation(() => {
+        select: jest.fn().mockImplementation((fields?: unknown) => {
+            capturedSelects.push(fields);
             selectCallCount += 1;
             const currentSelect = selectCallCount;
             const chain: any = {
                 from: jest.fn().mockReturnThis(),
                 where: jest.fn((clause: any) => {
                     capturedWhereClauses.push(clause);
-                    // First select locks the SharedModel row; second select reads the linked Templates.
-                    return currentSelect === 1 ? chain : Promise.resolve(options.linkedTemplates ?? []);
+                    return chain;
                 }),
                 for: jest.fn().mockReturnThis(),
-                limit: jest.fn<any>().mockResolvedValue(options.row ? [options.row] : []),
+                limit: jest.fn<any>((value: number) => {
+                    capturedLimits.push(value);
+                    // First select locks the SharedModel row; second select reads the linked Templates.
+                    return Promise.resolve(currentSelect === 1
+                        ? (options.row ? [options.row] : [])
+                        : (options.linkedTemplates ?? []));
+                }),
             };
             return chain;
         }),
@@ -84,7 +92,9 @@ function mockDb(options: {
         delete: jest.fn().mockReturnThis(),
         where: jest.fn().mockReturnThis(),
         returning: jest.fn<any>().mockResolvedValue(options.row ? [options.row] : []),
+        _capturedSelects: capturedSelects,
         _capturedWhereClauses: capturedWhereClauses,
+        _capturedLimits: capturedLimits,
     };
     db.transaction = jest.fn((cb: any) => cb(db));
     return db;
@@ -185,19 +195,8 @@ describe('PUT /sharedmodels/:id immutability guard', () => {
 });
 
 describe('DELETE /sharedmodels/:id reference-integrity guard', () => {
-    it.each([
-        ['bare', 'apap://models/lease v1'],
-        ['resource:...#', 'resource:org.accordproject.protocol@1.0.0.SharedModel#apap://models/lease v1'],
-        ['encodeURIComponent', 'resource:org.accordproject.protocol@1.0.0.SharedModel#apap%3A%2F%2Fmodels%2Flease%20v1'],
-        ['encodeURI', 'resource:org.accordproject.protocol@1.0.0.SharedModel#apap://models/lease%20v1'],
-    ])('rejects deletion with 409 SHARED_MODEL_IN_USE when a Template references the SharedModel (%s)', async (_spelling, sharedModel) => {
-        const db = mockDb({
-            row: existing,
-            linkedTemplates: [
-                { templateModel: { typeName: 'org.example.Other', sharedModel: 'apap://models/other' } },
-                { templateModel: { typeName: 'org.example.Lease', sharedModel } },
-            ],
-        });
+    it('rejects deletion with 409 SHARED_MODEL_IN_USE when a Template references the SharedModel', async () => {
+        const db = mockDb({ row: existing, linkedTemplates: [{ id: 1 }] });
         const res = await request(buildApp(db)).delete('/sharedmodels/1');
 
         expect(res.status).toBe(409);
@@ -207,30 +206,27 @@ describe('DELETE /sharedmodels/:id reference-integrity guard', () => {
         expect(db.delete).not.toHaveBeenCalled();
     });
 
-    it('allows deletion when Templates link only to other SharedModels', async () => {
-        const db = mockDb({
-            row: existing,
-            linkedTemplates: [
-                { templateModel: { sharedModel: 'apap://models/lease v10' } },
-                { templateModel: { sharedModel: null } },
-                { templateModel: null },
-            ],
-        });
-        const res = await request(buildApp(db)).delete('/sharedmodels/1');
-
-        expect(res.status).toBe(200);
-        expect(db.delete).toHaveBeenCalledTimes(1);
-    });
-
     // `->>` decodes every string in the document, so one Template holding a \u0000 or an
     // unpaired surrogate escape would fail the query, and every DELETE, with a 500.
-    it('finds linked Templates by the raw JSON text, without decoding it in Postgres', async () => {
+    // Matching the exact JSON member literal also keeps unrelated inline models whose
+    // text merely contains `sharedModel` out of the result set.
+    it('matches every sharedModel spelling as a raw JSON member literal in SQL', async () => {
         const db = mockDb({ row: existing });
         await request(buildApp(db)).delete('/sharedmodels/1');
 
         const query = new PgDialect({ casing: 'snake_case' }).sqlToQuery(db._capturedWhereClauses[1]);
-        expect(query.sql).toBe('"Template"."template_model"::text like \'%"sharedModel"%\'');
-        expect(query.params).toEqual([]);
+        const prefix = 'resource:org.accordproject.protocol@1.0.0.SharedModel#';
+        expect(query.sql).not.toContain('->>');
+        expect(query.sql).not.toContain('like');
+        expect(query.sql).toContain('strpos("Template"."template_model"::text, $1) > 0');
+        expect(query.params).toEqual([
+            `"sharedModel":${JSON.stringify(existing.uri)}`,
+            `"sharedModel":${JSON.stringify(`${prefix}${existing.uri}`)}`,
+            `"sharedModel":${JSON.stringify(`${prefix}${encodeURIComponent(existing.uri)}`)}`,
+            `"sharedModel":${JSON.stringify(`${prefix}${encodeURI(existing.uri)}`)}`,
+        ]);
+        expect(Object.keys(db._capturedSelects[1])).toEqual(['id']);
+        expect(db._capturedLimits[db._capturedLimits.length - 1]).toBe(1);
     });
 
     it('allows deletion when no Template references the SharedModel', async () => {
@@ -280,7 +276,8 @@ describe('assertSharedModelContentImmutable & assertSharedModelNotInUse edge cas
         const db: any = {
             select: jest.fn().mockReturnThis(),
             from: jest.fn().mockReturnThis(),
-            where: jest.fn<any>().mockResolvedValue([{ templateModel: { sharedModel: existing.uri } }]),
+            where: jest.fn().mockReturnThis(),
+            limit: jest.fn<any>().mockResolvedValue([{ id: 1 }]),
         };
 
         await expect(assertSharedModelNotInUse(existing as any, db)).rejects.toThrow(

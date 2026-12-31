@@ -510,11 +510,12 @@ export function assertSharedModelContentImmutable(existing: SharedModelRow, upda
  * `templateModel.sharedModel`, matching bare, `resource:...#`,
  * `encodeURIComponent`, and `encodeURI` URI spellings.
  *
- * The reference is compared here instead of with `->>` in SQL. `->>` decodes
- * every string in the document, so one template holding a `\u0000` or an
- * unpaired surrogate escape, which a `json` column accepts, would fail the
- * query and block every delete. The raw-text filter decodes nothing, and the
- * templates it returns rarely carry an inline model, so their rows are small.
+ * The reference is matched in SQL on the raw JSON text rather than with `->>`.
+ * `->>` decodes every string in the document, so one template holding a
+ * `\u0000` or an unpaired surrogate escape, which a `json` column accepts,
+ * would fail the query and block every delete. Each candidate is compared as
+ * its JSON member literal (`"sharedModel":"<escaped URI>"`), so unrelated
+ * templates whose text merely contains `sharedModel` are never fetched.
  */
 export async function assertSharedModelNotInUse(existing: SharedModelRow, db: DbExecutor): Promise<void> {
     const candidates = sharedModelUriCandidates(existing.uri);
@@ -522,16 +523,18 @@ export async function assertSharedModelNotInUse(existing: SharedModelRow, db: Db
         return;
     }
 
-    const linked = await db
-        .select({ templateModel: Template.templateModel })
-        .from(Template)
-        .where(sql`${Template.templateModel}::text like '%"sharedModel"%'`);
+    const memberLiterals = candidates.map((uri) => `"sharedModel":${JSON.stringify(uri)}`);
+    const matches = memberLiterals.map((literal) =>
+        sql`strpos(${Template.templateModel}::text, ${literal}) > 0`);
+    const whereClause = matches.length === 1 ? matches[0] : or(...matches);
 
-    const inUse = linked.some(({ templateModel }) => {
-        const reference = (templateModel as { sharedModel?: unknown } | null)?.sharedModel;
-        return typeof reference === 'string' && candidates.includes(reference);
-    });
-    if (inUse) {
+    const referencing = await db
+        .select({ id: Template.id })
+        .from(Template)
+        .where(whereClause)
+        .limit(1);
+
+    if (referencing.length > 0) {
         throw new SharedModelInUseError(existing.id);
     }
 }
